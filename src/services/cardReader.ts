@@ -2,6 +2,7 @@ import { EasyCardAppletUnavailableError } from '../error/easyCardAppletUnavailab
 import { FailedToReadCardError } from '../error/failedToReadCardError';
 import { IcashUnavailableError } from '../error/icashUnavailableError';
 import { MissingNecessaryKeysError } from '../error/missingNecessaryKeysError';
+import { KeyServerUnauthorizedError } from '../error/keyServerUnauthorizedError';
 import { Card, CardReadResult, CardType, TpassInfo } from '../types';
 import { getCard } from './cardService';
 import { readEasyCardChip } from './easyCardApplet';
@@ -19,14 +20,18 @@ import {
  */
 export async function readViaApplet(
     session: CardSession,
+    onBackgroundError?: (err: unknown) => void,
 ): Promise<CardReadResult> {
     const chip = await readEasyCardChip(session.transceive);
 
     let meta: Card | null = null;
     try {
-        meta = await getCard(session.uid);
+        meta = await getCard(session.uid, onBackgroundError);
     } catch (err) {
-        // 免金鑰讀取即使後端查無此卡也成立。
+        // 免金鑰讀取即使後端查無此卡也成立；認證失敗仍要讓使用者知道。
+        if (err instanceof KeyServerUnauthorizedError) {
+            onBackgroundError?.(err);
+        }
     }
 
     const card: Card = {
@@ -53,14 +58,18 @@ export async function readViaApplet(
  */
 export async function readViaIcash(
     session: CardSession,
+    onBackgroundError?: (err: unknown) => void,
 ): Promise<CardReadResult> {
     const icash = await readIcashCard(session.transceive);
 
     let meta: Card | null = null;
     try {
-        meta = await getCard(session.uid);
+        meta = await getCard(session.uid, onBackgroundError);
     } catch (err) {
-        // 免金鑰讀取即使後端查無此卡也成立。
+        // 免金鑰讀取即使後端查無此卡也成立；認證失敗仍要讓使用者知道。
+        if (err instanceof KeyServerUnauthorizedError) {
+            onBackgroundError?.(err);
+        }
     }
 
     const card: Card = {
@@ -87,8 +96,9 @@ export async function readViaIcash(
 export async function readViaServerKeys(
     session: CardSession,
     prefetched?: Card,
+    onBackgroundError?: (err: unknown) => void,
 ): Promise<CardReadResult> {
-    const card = prefetched ?? (await getCard(session.uid));
+    const card = prefetched ?? (await getCard(session.uid, onBackgroundError));
     const balance = await readBalance(card);
 
     const warnings: string[] = [];
@@ -138,11 +148,15 @@ const CLASSIC_ATTEMPTS = 10;
  */
 async function tryClassicWithKeys(
     session: CardSession,
+    onBackgroundError?: (err: unknown) => void,
 ): Promise<CardReadResult | null> {
     let card: Card;
     try {
-        card = await getCard(session.uid);
+        card = await getCard(session.uid, onBackgroundError);
     } catch (err) {
+        if (err instanceof KeyServerUnauthorizedError) {
+            onBackgroundError?.(err);
+        }
         return null;
     }
     if (!card?.sectors?.some((sector) => sector.index === 2 && sector.keyA)) {
@@ -152,7 +166,7 @@ async function tryClassicWithKeys(
     await session.connectMifareClassic();
     for (let attempt = 1; attempt <= CLASSIC_ATTEMPTS; attempt++) {
         try {
-            return await readViaServerKeys(session, card);
+            return await readViaServerKeys(session, card, onBackgroundError);
         } catch (err) {
             if (!(err instanceof FailedToReadCardError)) {
                 throw err;
@@ -170,9 +184,12 @@ async function tryClassicWithKeys(
  * 4. 都不是但有 MIFARE 面向，或無 applet 的純舊卡/聯名卡 → 後端金鑰路徑。
  * 都不成立才拋 FailedToReadCardError。
  */
-export async function readCard(session: CardSession): Promise<CardReadResult> {
+export async function readCard(
+    session: CardSession,
+    onBackgroundError?: (err: unknown) => void,
+): Promise<CardReadResult> {
     if (session.hasIsoDep && session.hasMifareClassic) {
-        const result = await tryClassicWithKeys(session);
+        const result = await tryClassicWithKeys(session, onBackgroundError);
         if (result) {
             return result;
         }
@@ -181,7 +198,7 @@ export async function readCard(session: CardSession): Promise<CardReadResult> {
     if (session.hasIsoDep) {
         await session.connectIsoDep();
         try {
-            return await readViaApplet(session);
+            return await readViaApplet(session, onBackgroundError);
         } catch (err) {
             if (!(err instanceof EasyCardAppletUnavailableError)) {
                 throw err;
@@ -189,7 +206,7 @@ export async function readCard(session: CardSession): Promise<CardReadResult> {
         }
 
         try {
-            return await readViaIcash(session);
+            return await readViaIcash(session, onBackgroundError);
         } catch (err) {
             if (
                 !(err instanceof IcashUnavailableError) ||
@@ -202,7 +219,7 @@ export async function readCard(session: CardSession): Promise<CardReadResult> {
 
     if (session.hasMifareClassic) {
         await session.connectMifareClassic();
-        return readViaServerKeys(session);
+        return readViaServerKeys(session, undefined, onBackgroundError);
     }
 
     throw new FailedToReadCardError();

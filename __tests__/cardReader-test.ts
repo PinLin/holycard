@@ -349,7 +349,7 @@ describe('readViaServerKeys', () => {
         const result = await readViaServerKeys(makeSession());
 
         // 後端金鑰查詢要用 session 的 uid,而非誤傳整個 session。
-        expect(getCard).toHaveBeenCalledWith('ABCD1234');
+        expect(getCard).toHaveBeenCalledWith('ABCD1234', undefined);
         expect(result.kuokuangPoints).toBe(15);
         expect(readTpassInfo).not.toHaveBeenCalled();
         expect(result.serverKeysUsed).toBe(true);

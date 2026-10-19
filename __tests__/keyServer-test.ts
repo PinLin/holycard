@@ -1,12 +1,18 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Keychain from 'react-native-keychain';
+import { CardUnavailableError } from '../src/error/cardUnavailableError';
 import { KeyServerNotSetError } from '../src/error/keyServerNotSetError';
+import { KeyServerTimeoutError } from '../src/error/keyServerTimeoutError';
+import { KeyServerUnauthorizedError } from '../src/error/keyServerUnauthorizedError';
 import { getCard } from '../src/services/cardService';
 import {
+    buildAuthHeaders,
     buildKeyUrl,
     hasUidPlaceholder,
+    loadKeyServerAuth,
     loadKeyServerUrl,
     normalizeKeyServerUrl,
+    saveKeyServerAuth,
     saveKeyServerUrl,
 } from '../src/services/settingsStorage';
 
@@ -19,12 +25,14 @@ jest.mock('@react-native-async-storage/async-storage', () => ({
 jest.mock('react-native-keychain', () => ({
     getGenericPassword: jest.fn(),
     setGenericPassword: jest.fn(),
+    resetGenericPassword: jest.fn(),
     ACCESSIBLE: { AFTER_FIRST_UNLOCK: 'AFTER_FIRST_UNLOCK' },
 }));
 
 const mockedGetItem = AsyncStorage.getItem as jest.Mock;
 const mockedGetPassword = Keychain.getGenericPassword as jest.Mock;
 const mockedSetPassword = Keychain.setGenericPassword as jest.Mock;
+const mockedResetPassword = Keychain.resetGenericPassword as jest.Mock;
 const card = {
     uid: 'ABCD1234',
     type: 1,
@@ -158,6 +166,7 @@ describe('getCard with key server', () => {
 
         expect(globalThis.fetch).toHaveBeenCalledWith(
             'https://keys.example.com/ABCD1234',
+            expect.anything(),
         );
         expect(mockedGetPassword).toHaveBeenCalledWith({
             service: 'card:https://keys.example.com/{uid}:ABCD1234',
@@ -172,6 +181,7 @@ describe('getCard with key server', () => {
 
         expect(globalThis.fetch).toHaveBeenCalledWith(
             'https://nas.local/keys/ABCD1234.json',
+            expect.anything(),
         );
     });
 
@@ -187,9 +197,260 @@ describe('getCard with key server', () => {
         expect(result.nickname).toBe('cached');
         expect(globalThis.fetch).toHaveBeenCalledWith(
             'https://keys.example.com/ABCD1234',
+            expect.anything(),
         );
         expect(mockedSetPassword.mock.calls[0][2].service).toBe(
             'card:https://keys.example.com/{uid}:ABCD1234',
         );
+    });
+});
+
+describe('buildAuthHeaders', () => {
+    test('none 回空物件', () => {
+        expect(buildAuthHeaders({ type: 'none' })).toEqual({});
+    });
+
+    test('bearer 組出 Authorization', () => {
+        expect(buildAuthHeaders({ type: 'bearer', token: 'abc.def' })).toEqual({
+            Authorization: 'Bearer abc.def',
+        });
+    });
+
+    test('basic：user:pass 的 base64', () => {
+        expect(
+            buildAuthHeaders({
+                type: 'basic',
+                username: 'user',
+                password: 'pass',
+            }),
+        ).toEqual({ Authorization: 'Basic dXNlcjpwYXNz' });
+    });
+
+    test('basic 含中文帳密以 UTF-8 編碼', () => {
+        const header = buildAuthHeaders({
+            type: 'basic',
+            username: '王小明',
+            password: '密碼é',
+        }).Authorization;
+        const expected = '546L5bCP5piOOuWvhueivMOp';
+        expect(header).toBe(`Basic ${expected}`);
+    });
+
+    test('basic 空密碼與各種長度的填充', () => {
+        const cases: [string, string][] = [
+            ['a', 'YTo='],
+            ['ab', 'YWI6'],
+            ['abc', 'YWJjOg=='],
+            ['abcd', 'YWJjZDo='],
+        ];
+        for (const [username, encoded] of cases) {
+            expect(
+                buildAuthHeaders({ type: 'basic', username, password: '' })
+                    .Authorization,
+            ).toBe(`Basic ${encoded}`);
+        }
+    });
+});
+
+describe('key server auth setting', () => {
+    test('缺少 auth type 時回 none（舊版相容）', async () => {
+        mockedGetItem.mockResolvedValue(null);
+        expect(await loadKeyServerAuth()).toEqual({ type: 'none' });
+        expect(mockedGetPassword).not.toHaveBeenCalled();
+    });
+
+    test('bearer 與 basic 從 Keychain 還原', async () => {
+        mockedGetItem.mockResolvedValue('bearer');
+        mockedGetPassword.mockResolvedValue({
+            username: 'bearer',
+            password: 'tok',
+        });
+        expect(await loadKeyServerAuth()).toEqual({
+            type: 'bearer',
+            token: 'tok',
+        });
+        expect(mockedGetPassword).toHaveBeenCalledWith({
+            service: 'key-server-auth',
+        });
+
+        mockedGetItem.mockResolvedValue('basic');
+        mockedGetPassword.mockResolvedValue({ username: 'u', password: 'p' });
+        expect(await loadKeyServerAuth()).toEqual({
+            type: 'basic',
+            username: 'u',
+            password: 'p',
+        });
+    });
+
+    test('有類型但 Keychain 沒有憑證時回 none', async () => {
+        mockedGetItem.mockResolvedValue('bearer');
+        mockedGetPassword.mockResolvedValue(false);
+        expect(await loadKeyServerAuth()).toEqual({ type: 'none' });
+    });
+
+    test('save none 會清掉 Keychain 與類型', async () => {
+        await saveKeyServerAuth({ type: 'none' });
+        expect(mockedResetPassword).toHaveBeenCalledWith({
+            service: 'key-server-auth',
+        });
+        expect(AsyncStorage.removeItem).toHaveBeenCalledWith(
+            'key-server-auth-type',
+        );
+        expect(mockedSetPassword).not.toHaveBeenCalled();
+    });
+
+    test('save bearer／basic 寫入 Keychain 與類型', async () => {
+        await saveKeyServerAuth({ type: 'bearer', token: 'tok' });
+        expect(mockedSetPassword).toHaveBeenLastCalledWith(
+            'bearer',
+            'tok',
+            expect.objectContaining({ service: 'key-server-auth' }),
+        );
+        expect(AsyncStorage.setItem).toHaveBeenLastCalledWith(
+            'key-server-auth-type',
+            'bearer',
+        );
+
+        await saveKeyServerAuth({
+            type: 'basic',
+            username: 'u',
+            password: 'p',
+        });
+        expect(mockedSetPassword).toHaveBeenLastCalledWith(
+            'u',
+            'p',
+            expect.objectContaining({ service: 'key-server-auth' }),
+        );
+        expect(AsyncStorage.setItem).toHaveBeenLastCalledWith(
+            'key-server-auth-type',
+            'basic',
+        );
+    });
+});
+
+describe('fetchCard 認證與錯誤', () => {
+    const serverUrl = 'https://keys.example.com/{uid}';
+
+    function mockStorage(authType: string | null) {
+        mockedGetItem.mockImplementation(async (key: string) =>
+            key === 'key-server-url' ? serverUrl : authType,
+        );
+    }
+
+    test('只有 key-server-url 時 headers 為空物件', async () => {
+        mockStorage(null);
+        mockedGetPassword.mockResolvedValue(false);
+
+        await getCard('ABCD1234');
+
+        expect(globalThis.fetch).toHaveBeenCalledWith(
+            'https://keys.example.com/ABCD1234',
+            expect.objectContaining({ headers: {} }),
+        );
+    });
+
+    test('fetch 帶上 Authorization header', async () => {
+        mockStorage('bearer');
+        mockedGetPassword.mockImplementation(async ({ service }: any) =>
+            service === 'key-server-auth'
+                ? { username: 'bearer', password: 'tok' }
+                : false,
+        );
+
+        await getCard('ABCD1234');
+
+        expect(globalThis.fetch).toHaveBeenCalledWith(
+            'https://keys.example.com/ABCD1234',
+            expect.objectContaining({
+                headers: { Authorization: 'Bearer tok' },
+            }),
+        );
+    });
+
+    test.each([401, 403])(
+        '%i 拋 KeyServerUnauthorizedError',
+        async (status) => {
+            mockStorage(null);
+            mockedGetPassword.mockResolvedValue(false);
+            globalThis.fetch = jest
+                .fn()
+                .mockResolvedValue({ ok: false, status }) as any;
+
+            await expect(getCard('ABCD1234')).rejects.toBeInstanceOf(
+                KeyServerUnauthorizedError,
+            );
+        },
+    );
+
+    test('404 仍拋 CardUnavailableError', async () => {
+        mockStorage(null);
+        mockedGetPassword.mockResolvedValue(false);
+        globalThis.fetch = jest
+            .fn()
+            .mockResolvedValue({ ok: false, status: 404 }) as any;
+
+        await expect(getCard('ABCD1234')).rejects.toBeInstanceOf(
+            CardUnavailableError,
+        );
+    });
+
+    test('逾時拋 KeyServerTimeoutError', async () => {
+        jest.useFakeTimers();
+        try {
+            mockStorage(null);
+            mockedGetPassword.mockResolvedValue(false);
+            globalThis.fetch = jest.fn(
+                (_url: string, init: any) =>
+                    new Promise((_resolve, reject) => {
+                        init.signal.addEventListener('abort', () =>
+                            reject(new Error('aborted')),
+                        );
+                    }),
+            ) as any;
+
+            const pending = getCard('ABCD1234');
+            const assertion = expect(pending).rejects.toBeInstanceOf(
+                KeyServerTimeoutError,
+            );
+            await jest.advanceTimersByTimeAsync(10000);
+            await assertion;
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    test('有快取且背景刷新 401 時呼叫 onBackgroundError', async () => {
+        mockStorage(null);
+        mockedGetPassword.mockResolvedValue({
+            password: JSON.stringify(card),
+        });
+        globalThis.fetch = jest
+            .fn()
+            .mockResolvedValue({ ok: false, status: 401 }) as any;
+        const onBackgroundError = jest.fn();
+
+        await getCard('ABCD1234', onBackgroundError);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+
+        expect(onBackgroundError).toHaveBeenCalledTimes(1);
+        expect(onBackgroundError.mock.calls[0][0]).toBeInstanceOf(
+            KeyServerUnauthorizedError,
+        );
+    });
+
+    test('其他背景錯誤維持靜默', async () => {
+        mockStorage(null);
+        mockedGetPassword.mockResolvedValue({
+            password: JSON.stringify(card),
+        });
+        globalThis.fetch = jest
+            .fn()
+            .mockResolvedValue({ ok: false, status: 500 }) as any;
+        const onBackgroundError = jest.fn();
+
+        await getCard('ABCD1234', onBackgroundError);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+
+        expect(onBackgroundError).not.toHaveBeenCalled();
     });
 });

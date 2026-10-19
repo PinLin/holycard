@@ -1,6 +1,51 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as Keychain from 'react-native-keychain';
+
+declare function btoa(data: string): string;
 
 const KEY_SERVER_STORAGE_KEY = 'key-server-url';
+const KEY_SERVER_AUTH_TYPE_KEY = 'key-server-auth-type';
+const KEY_SERVER_AUTH_SERVICE = 'key-server-auth';
+
+export type KeyServerAuth =
+    | { type: 'none' }
+    | { type: 'bearer'; token: string }
+    | { type: 'basic'; username: string; password: string };
+
+export const NO_AUTH: KeyServerAuth = { type: 'none' };
+
+export function isSameAuth(a: KeyServerAuth, b: KeyServerAuth): boolean {
+    if (a.type === 'bearer' && b.type === 'bearer') {
+        return a.token === b.token;
+    }
+    if (a.type === 'basic' && b.type === 'basic') {
+        return a.username === b.username && a.password === b.password;
+    }
+    return a.type === b.type;
+}
+
+export function utf8Base64(text: string): string {
+    const binary = encodeURIComponent(text).replace(
+        /%([0-9A-F]{2})/g,
+        (_m, hex) => String.fromCharCode(parseInt(hex, 16)),
+    );
+    return btoa(binary);
+}
+
+export function buildAuthHeaders(auth: KeyServerAuth): Record<string, string> {
+    switch (auth.type) {
+        case 'bearer':
+            return { Authorization: `Bearer ${auth.token}` };
+        case 'basic':
+            return {
+                Authorization: `Basic ${utf8Base64(
+                    `${auth.username}:${auth.password}`,
+                )}`,
+            };
+        default:
+            return {};
+    }
+}
 
 export const KEY_SERVER_UID_PLACEHOLDER = '{uid}';
 
@@ -47,4 +92,48 @@ export async function saveKeyServerUrl(url: string | null): Promise<void> {
         return;
     }
     await AsyncStorage.setItem(KEY_SERVER_STORAGE_KEY, url);
+}
+
+/** 缺少類型、憑證或讀取失敗時視為 none。 */
+export async function loadKeyServerAuth(): Promise<KeyServerAuth> {
+    try {
+        const type = await AsyncStorage.getItem(KEY_SERVER_AUTH_TYPE_KEY);
+        if (type !== 'bearer' && type !== 'basic') {
+            return NO_AUTH;
+        }
+        const credential = await Keychain.getGenericPassword({
+            service: KEY_SERVER_AUTH_SERVICE,
+        });
+        if (!credential) {
+            return NO_AUTH;
+        }
+        return type === 'bearer'
+            ? { type, token: credential.password }
+            : {
+                  type,
+                  username: credential.username,
+                  password: credential.password,
+              };
+    } catch {
+        return NO_AUTH;
+    }
+}
+
+export async function saveKeyServerAuth(auth: KeyServerAuth): Promise<void> {
+    if (auth.type === 'none') {
+        await AsyncStorage.removeItem(KEY_SERVER_AUTH_TYPE_KEY);
+        await Keychain.resetGenericPassword({
+            service: KEY_SERVER_AUTH_SERVICE,
+        });
+        return;
+    }
+    await Keychain.setGenericPassword(
+        auth.type === 'bearer' ? 'bearer' : auth.username,
+        auth.type === 'bearer' ? auth.token : auth.password,
+        {
+            service: KEY_SERVER_AUTH_SERVICE,
+            accessible: Keychain.ACCESSIBLE.AFTER_FIRST_UNLOCK,
+        },
+    );
+    await AsyncStorage.setItem(KEY_SERVER_AUTH_TYPE_KEY, auth.type);
 }

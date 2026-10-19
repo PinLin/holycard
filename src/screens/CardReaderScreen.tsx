@@ -15,7 +15,11 @@ import { KeyServerModal } from '../components/KeyServerModal';
 import { useCardReader } from '../hooks/useCardReader';
 import { deleteHistoryEntry, loadHistory } from '../services/historyStorage';
 import {
+    KeyServerAuth,
+    loadKeyServerAuth,
     loadKeyServerUrl,
+    NO_AUTH,
+    saveKeyServerAuth,
     saveKeyServerUrl,
 } from '../services/settingsStorage';
 import { CardReadResult } from '../types';
@@ -32,6 +36,8 @@ export function CardReaderScreen() {
         React.useState<CardReadResult | null>(null);
     const [keyServerVisible, setKeyServerVisible] = React.useState(false);
     const [keyServerUrl, setKeyServerUrl] = React.useState<string | null>(null);
+    const [keyServerAuth, setKeyServerAuth] =
+        React.useState<KeyServerAuth>(NO_AUTH);
     const {
         status,
         result,
@@ -55,6 +61,9 @@ export function CardReaderScreen() {
     useEffect(() => {
         loadKeyServerUrl()
             .then(setKeyServerUrl)
+            .catch(() => {});
+        loadKeyServerAuth()
+            .then(setKeyServerAuth)
             .catch(() => {});
     }, []);
 
@@ -131,11 +140,21 @@ export function CardReaderScreen() {
                 visible={keyServerVisible}
                 darkMode={isDarkMode}
                 currentUrl={keyServerUrl}
+                currentAuth={keyServerAuth}
                 onClose={() => setKeyServerVisible(false)}
-                onSave={async (url) => {
+                onSave={async (url, auth) => {
                     try {
-                        await saveKeyServerUrl(url);
+                        await saveKeyServerAuth(auth);
+                        try {
+                            await saveKeyServerUrl(url);
+                        } catch (saveError) {
+                            await saveKeyServerAuth(keyServerAuth).catch(
+                                () => {},
+                            );
+                            throw saveError;
+                        }
                         setKeyServerUrl(url);
+                        setKeyServerAuth(auth);
                         setKeyServerVisible(false);
                         ToastAndroid.show(
                             url ? '已儲存金鑰來源' : '已清除金鑰來源',
