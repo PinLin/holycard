@@ -7,6 +7,9 @@ import { KeyServerUnauthorizedError } from '../src/error/keyServerUnauthorizedEr
 import { getCard } from '../src/services/cardService';
 import {
     buildAuthHeaders,
+    isSameAuth,
+    isValidHeaderName,
+    isValidHeaderValue,
     buildKeyUrl,
     hasUidPlaceholder,
     loadKeyServerAuth,
@@ -226,6 +229,16 @@ describe('buildAuthHeaders', () => {
         ).toEqual({ Authorization: 'Basic dXNlcjpwYXNz' });
     });
 
+    test('header 以自訂名稱送出原值', () => {
+        expect(
+            buildAuthHeaders({
+                type: 'header',
+                name: 'X-API-Key',
+                value: 'secret',
+            }),
+        ).toEqual({ 'X-API-Key': 'secret' });
+    });
+
     test('basic 含中文帳密以 UTF-8 編碼', () => {
         const header = buildAuthHeaders({
             type: 'basic',
@@ -326,6 +339,65 @@ describe('key server auth setting', () => {
             'basic',
         );
     });
+
+    test('header 存入後讀回相同內容', async () => {
+        await saveKeyServerAuth({
+            type: 'header',
+            name: 'X-API-Key',
+            value: 'secret',
+        });
+        expect(mockedSetPassword).toHaveBeenLastCalledWith(
+            'X-API-Key',
+            'secret',
+            expect.objectContaining({ service: 'key-server-auth' }),
+        );
+        expect(AsyncStorage.setItem).toHaveBeenLastCalledWith(
+            'key-server-auth-type',
+            'header',
+        );
+
+        mockedGetItem.mockResolvedValue('header');
+        mockedGetPassword.mockResolvedValue({
+            username: 'X-API-Key',
+            password: 'secret',
+        } as any);
+        expect(await loadKeyServerAuth()).toEqual({
+            type: 'header',
+            name: 'X-API-Key',
+            value: 'secret',
+        });
+    });
+});
+
+describe('isValidHeaderValue', () => {
+    test('只接受可列印的 ASCII', () => {
+        expect(isValidHeaderValue('abc.DEF-123_~ =')).toBe(true);
+        expect(isValidHeaderValue('')).toBe(false);
+        expect(isValidHeaderValue('金鑰')).toBe(false);
+        expect(isValidHeaderValue('ａｂｃ')).toBe(false);
+        expect(isValidHeaderValue('a\nb')).toBe(false);
+    });
+});
+
+describe('isSameAuth', () => {
+    test('header 的名稱或值不同即視為不同', () => {
+        const base = { type: 'header', name: 'X-Key', value: 'v' } as const;
+        expect(isSameAuth(base, { ...base })).toBe(true);
+        expect(isSameAuth(base, { ...base, name: 'X-Other' })).toBe(false);
+        expect(isSameAuth(base, { ...base, value: 'w' })).toBe(false);
+        expect(isSameAuth(base, { type: 'none' })).toBe(false);
+    });
+});
+
+describe('isValidHeaderName', () => {
+    test('接受 token 字元、拒絕空白與冒號', () => {
+        expect(isValidHeaderName('X-API-Key')).toBe(true);
+        expect(isValidHeaderName('x_api.key')).toBe(true);
+        expect(isValidHeaderName('')).toBe(false);
+        expect(isValidHeaderName('X API Key')).toBe(false);
+        expect(isValidHeaderName('X-Key:')).toBe(false);
+        expect(isValidHeaderName('金鑰')).toBe(false);
+    });
 });
 
 describe('fetchCard 認證與錯誤', () => {
@@ -366,6 +438,26 @@ describe('fetchCard 認證與錯誤', () => {
             }),
         );
     });
+
+    test.each([
+        ['basic', 'user', 'pass', { Authorization: 'Basic dXNlcjpwYXNz' }],
+        ['header', 'X-API-Key', 'secret', { 'X-API-Key': 'secret' }],
+    ])(
+        '%s 的憑證會帶進 fetch',
+        async (authType, username, password, headers) => {
+            mockStorage(authType);
+            mockedGetPassword.mockImplementation(async ({ service }: any) =>
+                service === 'key-server-auth' ? { username, password } : false,
+            );
+
+            await getCard('ABCD1234');
+
+            expect(globalThis.fetch).toHaveBeenCalledWith(
+                'https://keys.example.com/ABCD1234',
+                expect.objectContaining({ headers }),
+            );
+        },
+    );
 
     test.each([401, 403])(
         '%i 拋 KeyServerUnauthorizedError',

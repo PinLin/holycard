@@ -10,7 +10,8 @@ const KEY_SERVER_AUTH_SERVICE = 'key-server-auth';
 export type KeyServerAuth =
     | { type: 'none' }
     | { type: 'bearer'; token: string }
-    | { type: 'basic'; username: string; password: string };
+    | { type: 'basic'; username: string; password: string }
+    | { type: 'header'; name: string; value: string };
 
 export const NO_AUTH: KeyServerAuth = { type: 'none' };
 
@@ -21,7 +22,15 @@ export function isSameAuth(a: KeyServerAuth, b: KeyServerAuth): boolean {
     if (a.type === 'basic' && b.type === 'basic') {
         return a.username === b.username && a.password === b.password;
     }
+    if (a.type === 'header' && b.type === 'header') {
+        return a.name === b.name && a.value === b.value;
+    }
     return a.type === b.type;
+}
+
+/** HTTP 標頭名稱只能用 RFC 9110 的 token 字元，否則 fetch 會直接丟例外。 */
+export function isValidHeaderName(name: string): boolean {
+    return /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name);
 }
 
 export function utf8Base64(text: string): string {
@@ -30,6 +39,11 @@ export function utf8Base64(text: string): string {
         (_m, hex) => String.fromCharCode(parseInt(hex, 16)),
     );
     return btoa(binary);
+}
+
+/** okhttp 只接受可列印的 ASCII 當標頭值，其他字元會讓 fetch 丟例外。 */
+export function isValidHeaderValue(value: string): boolean {
+    return /^[\x20-\x7E]+$/.test(value);
 }
 
 export function buildAuthHeaders(auth: KeyServerAuth): Record<string, string> {
@@ -42,6 +56,8 @@ export function buildAuthHeaders(auth: KeyServerAuth): Record<string, string> {
                     `${auth.username}:${auth.password}`,
                 )}`,
             };
+        case 'header':
+            return { [auth.name]: auth.value };
         default:
             return {};
     }
@@ -98,7 +114,7 @@ export async function saveKeyServerUrl(url: string | null): Promise<void> {
 export async function loadKeyServerAuth(): Promise<KeyServerAuth> {
     try {
         const type = await AsyncStorage.getItem(KEY_SERVER_AUTH_TYPE_KEY);
-        if (type !== 'bearer' && type !== 'basic') {
+        if (type !== 'bearer' && type !== 'basic' && type !== 'header') {
             return NO_AUTH;
         }
         const credential = await Keychain.getGenericPassword({
@@ -107,13 +123,21 @@ export async function loadKeyServerAuth(): Promise<KeyServerAuth> {
         if (!credential) {
             return NO_AUTH;
         }
-        return type === 'bearer'
-            ? { type, token: credential.password }
-            : {
-                  type,
-                  username: credential.username,
-                  password: credential.password,
-              };
+        if (type === 'bearer') {
+            return { type, token: credential.password };
+        }
+        if (type === 'header') {
+            return {
+                type,
+                name: credential.username,
+                value: credential.password,
+            };
+        }
+        return {
+            type,
+            username: credential.username,
+            password: credential.password,
+        };
     } catch {
         return NO_AUTH;
     }
@@ -127,13 +151,15 @@ export async function saveKeyServerAuth(auth: KeyServerAuth): Promise<void> {
         });
         return;
     }
-    await Keychain.setGenericPassword(
-        auth.type === 'bearer' ? 'bearer' : auth.username,
-        auth.type === 'bearer' ? auth.token : auth.password,
-        {
-            service: KEY_SERVER_AUTH_SERVICE,
-            accessible: Keychain.ACCESSIBLE.AFTER_FIRST_UNLOCK,
-        },
-    );
+    const [account, secret] =
+        auth.type === 'bearer'
+            ? ['bearer', auth.token]
+            : auth.type === 'header'
+            ? [auth.name, auth.value]
+            : [auth.username, auth.password];
+    await Keychain.setGenericPassword(account, secret, {
+        service: KEY_SERVER_AUTH_SERVICE,
+        accessible: Keychain.ACCESSIBLE.AFTER_FIRST_UNLOCK,
+    });
     await AsyncStorage.setItem(KEY_SERVER_AUTH_TYPE_KEY, auth.type);
 }
